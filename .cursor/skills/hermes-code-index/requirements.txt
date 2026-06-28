@@ -1,0 +1,15 @@
+# hermes-code-index skill dependencies
+# Bounded versions per the repo dependency-pinning policy.
+
+# Embeddings: in-process, offline after first download. Pulls numpy + torch.
+sentence-transformers>=3.0,<6
+
+# Syntax-aware chunking for code files.
+tree-sitter>=0.23,<0.26
+tree-sitter-language-pack>=0.7,<1
+
+# numpy is used directly for brute-force cosine search (also a transitive dep).
+numpy>=1.26,<3
+
+# Optional: only needed to extract text from .pdf files.
+pypdf>=4.0,<6

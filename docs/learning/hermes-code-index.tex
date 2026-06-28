@@ -1,0 +1,908 @@
+% Generated with the latex-learning-docs skill.
+% Compile with: pdflatex hermes-code-index.tex   (run twice for the TOC)
+
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{parskip}
+
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue}
+
+\definecolor{codegray}{gray}{0.95}
+\definecolor{codecomment}{rgb}{0.25,0.5,0.35}
+\definecolor{codekw}{rgb}{0.1,0.1,0.7}
+\definecolor{codestr}{rgb}{0.6,0.1,0.1}
+\lstdefinestyle{python}{
+  language=Python,
+  backgroundcolor=\color{codegray},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecomment}\itshape,
+  stringstyle=\color{codestr},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  breaklines=true,
+  showstringspaces=false,
+  frame=single,
+  tabsize=4,
+}
+
+\title{Hermes Code Index: A Line-by-Line Study}
+\author{karthikbt (with Hermes Agent)}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Overview}
+
+\textbf{Hermes Code Index} is a small, offline, free \emph{semantic code
+search} engine. You point it at a repository; it reads every file, splits each
+one into meaningful pieces (``chunks''), converts each chunk into a list of
+numbers (an ``embedding vector'') that captures its meaning, and stores those
+vectors in a local SQLite database. Later you ask a question in plain English;
+the engine embeds your question the same way and returns the chunks whose
+vectors are most similar, with their exact \texttt{file:line} location.
+
+The project is four small Python files, each owning one stage of the pipeline:
+
+\begin{description}
+  \item[\texttt{chunker.py}] Split one file into chunks. Code files are split
+    by their syntax (functions/classes) using \emph{tree-sitter}; other text
+    files are split into overlapping line windows; PDFs are split by page.
+  \item[\texttt{embed\_backends.py}] Turn a list of strings into normalized
+    vectors, using a local sentence-transformers model by default.
+  \item[\texttt{index.py}] Walk the repo, detect which files changed (via a
+    content hash), chunk and embed only those, and store everything in SQLite.
+  \item[\texttt{query.py}] Embed a question, compare it to every stored vector
+    with fast numpy math, and print the best matches.
+\end{description}
+
+Data flows in one direction when building the index
+(\texttt{index.py} $\rightarrow$ \texttt{chunker.py} $\rightarrow$
+\texttt{embed\_backends.py} $\rightarrow$ SQLite) and in the reverse direction
+when answering a question (question $\rightarrow$ \texttt{embed\_backends.py}
+$\rightarrow$ read vectors from SQLite $\rightarrow$ rank $\rightarrow$ print).
+
+\section{chunker.py}
+
+\subsection{Purpose}
+Takes a single file path and returns a list of \texttt{Chunk} objects, each a
+slice of the file with a start line, end line, and text. It prefers
+syntax-aware chunks for code (one per function or class), falls back to
+fixed-size overlapping line windows for other text, extracts page text for
+PDFs, and skips binary files entirely. Crucially, for code it also fills any
+gaps (imports, module-level statements) so no content is lost.
+
+\subsection{Code}
+\begin{lstlisting}[style=python]
+"""Split a source file into retrieval chunks.
+
+Strategy, in order of preference:
+  1. Code files in a supported language -> tree-sitter, one chunk per
+     function / class / similar definition. Oversized definitions are split
+     into their child definitions; lines not covered by any definition
+     (imports, module-level code) are captured as line-window "gap" chunks so
+     coverage is complete.
+  2. Any other text file -> overlapping line-window chunks.
+  3. ``.pdf`` -> one chunk per page via pypdf (if installed).
+  4. Binary files -> skipped (empty list).
+
+Run directly to preview a file's chunks:
+
+    python chunker.py path/to/file.py
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+try:
+    from tree_sitter_language_pack import get_parser
+except ImportError:  # tree-sitter optional; line-window fallback still works
+    get_parser = None
+
+try:
+    from pypdf import PdfReader
+except ImportError:  # pypdf optional; only needed for .pdf files
+    PdfReader = None
+
+
+WINDOW = 60          # lines per line-window chunk
+OVERLAP = 10         # overlap between consecutive line-window chunks
+MAX_DEF_LINES = 120  # definitions larger than this are split into children
+
+
+EXT_LANG = {
+    ".py": "python",
+    ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "tsx",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".c": "c", ".h": "c",
+    ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp",
+    ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".swift": "swift",
+    ".kt": "kotlin", ".kts": "kotlin",
+    ".scala": "scala",
+}
+
+CHUNK_TYPES = {
+    "python": {"function_definition", "class_definition", "decorated_definition"},
+    "javascript": {"function_declaration", "class_declaration", "method_definition",
+                   "generator_function_declaration"},
+    "typescript": {"function_declaration", "class_declaration", "method_definition",
+                   "interface_declaration", "abstract_class_declaration", "enum_declaration"},
+    "tsx": {"function_declaration", "class_declaration", "method_definition",
+            "interface_declaration", "abstract_class_declaration", "enum_declaration"},
+    "go": {"function_declaration", "method_declaration", "type_declaration"},
+    "rust": {"function_item", "struct_item", "impl_item", "enum_item", "trait_item", "mod_item"},
+    "java": {"method_declaration", "class_declaration", "interface_declaration",
+             "enum_declaration", "constructor_declaration"},
+    "c": {"function_definition", "struct_specifier"},
+    "cpp": {"function_definition", "class_specifier", "struct_specifier"},
+    "ruby": {"method", "class", "module", "singleton_method"},
+    "php": {"function_definition", "class_declaration", "method_declaration"},
+    "csharp": {"method_declaration", "class_declaration", "interface_declaration",
+               "struct_declaration"},
+    "swift": {"function_declaration", "class_declaration", "protocol_declaration"},
+    "kotlin": {"function_declaration", "class_declaration", "object_declaration"},
+    "scala": {"function_definition", "class_definition", "object_definition", "trait_definition"},
+}
+
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
+    ".zip", ".gz", ".bz2", ".xz", ".tar", ".7z", ".rar",
+    ".so", ".dylib", ".dll", ".bin", ".pyc", ".pyo", ".class", ".o", ".a",
+    ".exe", ".whl", ".jar", ".wasm",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp4", ".mp3", ".wav", ".ogg", ".flac", ".mov", ".avi", ".webm",
+    ".pdf",
+    ".db", ".sqlite", ".sqlite3",
+}
+
+
+@dataclass
+class Chunk:
+    path: str
+    start: int
+    end: int
+    text: str
+
+
+def _looks_binary(data: bytes, ext: str) -> bool:
+    if ext in BINARY_EXTS:
+        return True
+    return b"\x00" in data[:8192]
+
+
+def _line_window_chunks(path: str, text: str) -> list[Chunk]:
+    lines = text.splitlines()
+    n = len(lines)
+    if n == 0:
+        return []
+    chunks: list[Chunk] = []
+    step = max(1, WINDOW - OVERLAP)
+    i = 0
+    while i < n:
+        window = lines[i:i + WINDOW]
+        body = "\n".join(window)
+        if body.strip():
+            chunks.append(Chunk(path, i + 1, i + len(window), body))
+        if i + WINDOW >= n:
+            break
+        i += step
+    return chunks
+
+
+def _gap_chunks(path: str, lines: list[str], covered: list[bool]) -> list[Chunk]:
+    chunks: list[Chunk] = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        if covered[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not covered[j]:
+            j += 1
+        region = lines[i:j]
+        k = 0
+        while k < len(region):
+            window = region[k:k + WINDOW]
+            body = "\n".join(window)
+            if body.strip():
+                chunks.append(Chunk(path, i + k + 1, i + k + len(window), body))
+            k += WINDOW
+        i = j
+    return chunks
+
+
+def _collect_def_nodes(node, types: set[str]) -> list:
+    found = []
+    for child in node.named_children:
+        if child.type in types:
+            n_lines = child.end_point[0] - child.start_point[0] + 1
+            if n_lines > MAX_DEF_LINES:
+                inner = _collect_def_nodes(child, types)
+                found.extend(inner if inner else [child])
+            else:
+                found.append(child)
+        else:
+            found.extend(_collect_def_nodes(child, types))
+    return found
+
+
+def _ts_chunks(path: str, text: str, lang: str) -> list[Chunk]:
+    parser = get_parser(lang)
+    src = text.encode("utf-8")
+    tree = parser.parse(src)
+    nodes = _collect_def_nodes(tree.root_node, CHUNK_TYPES[lang])
+
+    lines = text.splitlines()
+    covered = [False] * len(lines)
+    chunks: list[Chunk] = []
+    for node in nodes:
+        start_row = node.start_point[0]
+        end_row = node.end_point[0]
+        body = src[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+        if not body.strip():
+            continue
+        chunks.append(Chunk(path, start_row + 1, end_row + 1, body))
+        for row in range(start_row, min(end_row + 1, len(covered))):
+            covered[row] = True
+
+    chunks.extend(_gap_chunks(path, lines, covered))
+    if not chunks:
+        return _line_window_chunks(path, text)
+    chunks.sort(key=lambda c: c.start)
+    return chunks
+
+
+def _pdf_chunks(p: Path) -> list[Chunk]:
+    if PdfReader is None:
+        return []
+    try:
+        reader = PdfReader(str(p))
+    except Exception:
+        return []
+    chunks: list[Chunk] = []
+    for page_no, page in enumerate(reader.pages, 1):
+        try:
+            body = (page.extract_text() or "").strip()
+        except Exception:
+            body = ""
+        if body:
+            chunks.append(Chunk(str(p), page_no, page_no, body))
+    return chunks
+
+
+def chunk_file(path) -> list[Chunk]:
+    p = Path(path)
+    ext = p.suffix.lower()
+
+    if ext == ".pdf":
+        return _pdf_chunks(p)
+
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return []
+    if _looks_binary(data, ext):
+        return []
+
+    text = data.decode("utf-8", errors="replace")
+    if not text.strip():
+        return []
+
+    lang = EXT_LANG.get(ext)
+    if lang and get_parser is not None and lang in CHUNK_TYPES:
+        try:
+            return _ts_chunks(str(p), text, lang)
+        except Exception:
+            return _line_window_chunks(str(p), text)
+    return _line_window_chunks(str(p), text)
+\end{lstlisting}
+
+\subsection{Line by line}
+\begin{description}
+  \item[Module docstring] The triple-quoted text at the top documents the
+    four-way strategy. It is just a string; Python ignores it at runtime but
+    tools display it as the module's help.
+  \item[\texttt{from \_\_future\_\_ import annotations}] Makes all type hints
+    be treated as text, so modern syntax like \texttt{list[Chunk]} works on
+    older interpreters and never costs runtime work.
+  \item[The two \texttt{try/except ImportError} blocks] Import tree-sitter and
+    pypdf \emph{optionally}. If a package is missing, the name is set to
+    \texttt{None} instead of crashing, and the code later checks for
+    \texttt{None} before using it. This is why the module still works (via
+    line windows) without tree-sitter.
+  \item[\texttt{WINDOW}, \texttt{OVERLAP}, \texttt{MAX\_DEF\_LINES}] Tunable
+    constants: window size for line chunks, how much consecutive windows
+    overlap (so a concept on a boundary is not cut in half), and the size above
+    which a big class is split into its methods.
+  \item[\texttt{EXT\_LANG}] A dictionary mapping a file extension to a
+    tree-sitter language name, so \texttt{.py} is parsed as Python, etc.
+  \item[\texttt{CHUNK\_TYPES}] For each language, the set of syntax-node names
+    that count as a ``definition'' worth making into its own chunk.
+  \item[\texttt{BINARY\_EXTS}] Extensions we never try to read as text.
+  \item[\texttt{@dataclass class Chunk}] The \texttt{@dataclass} decorator
+    auto-generates the boilerplate (constructor, etc.) for a simple data
+    holder with four fields: \texttt{path}, \texttt{start}, \texttt{end},
+    \texttt{text}.
+  \item[\texttt{\_looks\_binary}] Returns \texttt{True} if the extension is in
+    the blocklist, or if a NUL byte (\texttt{0x00}) appears in the first 8\,KB
+    --- a reliable sign of binary content.
+  \item[\texttt{\_line\_window\_chunks}] Splits text into overlapping windows.
+    \texttt{text.splitlines()} gives a list of lines; the \texttt{while} loop
+    advances by \texttt{step = WINDOW - OVERLAP} each time; each window becomes
+    a chunk if it has non-whitespace (\texttt{body.strip()}). Line numbers are
+    1-based (\texttt{i + 1}).
+  \item[\texttt{\_gap\_chunks}] Given a \texttt{covered} flag per line, finds
+    runs of \emph{uncovered} lines and windows them. This captures code that
+    lives between definitions (imports, top-level statements).
+  \item[\texttt{\_collect\_def\_nodes}] Recursively walks the syntax tree. For
+    each child node, if its type is a definition we keep it; if that definition
+    is bigger than \texttt{MAX\_DEF\_LINES} we recurse to split it into its
+    children (e.g. a huge class into methods); otherwise we recurse to look
+    \emph{inside} for definitions. \texttt{start\_point}/\texttt{end\_point}
+    are \texttt{(row, column)} pairs.
+  \item[\texttt{\_ts\_chunks}] The syntax-aware path. It encodes the text to
+    bytes (tree-sitter works on bytes), parses it into a tree, collects
+    definition nodes, turns each into a \texttt{Chunk} (converting 0-based rows
+    to 1-based lines), marks those lines covered, then appends gap chunks and
+    sorts everything by start line. If nothing was found it falls back to line
+    windows.
+  \item[\texttt{\_pdf\_chunks}] Reads a PDF (if pypdf is available) and makes
+    one chunk per page using \texttt{page.extract\_text()}.
+    \texttt{enumerate(reader.pages, 1)} numbers pages starting at 1.
+  \item[\texttt{chunk\_file}] The single public entry point. It routes by
+    extension: PDFs to \texttt{\_pdf\_chunks}; otherwise read bytes, skip
+    binaries, decode to text, and choose tree-sitter (if the language is
+    supported and the parser is available) or line windows. The
+    \texttt{try/except} around \texttt{\_ts\_chunks} guarantees a parser error
+    never loses the file --- it falls back to windows.
+\end{description}
+
+\section{embed\_backends.py}
+
+\subsection{Purpose}
+Provides one function, \texttt{embed(texts)}, that turns a list of strings into
+an \texttt{(n, dim)} array of L2-normalized float vectors. It supports two
+backends chosen by environment variable: a local sentence-transformers model
+(default) or a running Ollama server. Normalizing the vectors means cosine
+similarity later reduces to a simple dot product.
+
+\subsection{Code}
+\begin{lstlisting}[style=python]
+"""Turn text into normalized embedding vectors.
+
+One small interface -- ``embed(texts) -> np.ndarray`` -- with two swappable
+backends selected by environment variable:
+
+  HERMES_INDEX_EMBED_BACKEND   "sentence-transformers" (default) | "ollama"
+  HERMES_INDEX_EMBED_MODEL     override the model name for either backend
+  HERMES_INDEX_OLLAMA_URL      Ollama base URL (default http://localhost:11434)
+
+Vectors are L2-normalized, so cosine similarity is just a dot product.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.request
+
+import numpy as np
+
+try:
+    from sentence_transformers import SentenceTransformer
+except ImportError:  # only required for the default backend
+    SentenceTransformer = None
+
+
+DEFAULT_ST_MODEL = "BAAI/bge-small-en-v1.5"
+DEFAULT_OLLAMA_MODEL = "nomic-embed-text"
+
+_st_cache: dict[str, "SentenceTransformer"] = {}
+
+
+def _backend_name() -> str:
+    return os.environ.get("HERMES_INDEX_EMBED_BACKEND", "sentence-transformers").lower()
+
+
+def _model_name() -> str:
+    override = os.environ.get("HERMES_INDEX_EMBED_MODEL")
+    if override:
+        return override
+    return DEFAULT_OLLAMA_MODEL if _backend_name() == "ollama" else DEFAULT_ST_MODEL
+
+
+def _ollama_url() -> str:
+    return os.environ.get("HERMES_INDEX_OLLAMA_URL", "http://localhost:11434").rstrip("/")
+
+
+def backend_id() -> str:
+    """Stable identifier used to detect when the index must be rebuilt."""
+    return f"{_backend_name()}:{_model_name()}"
+
+
+def _st_model() -> "SentenceTransformer":
+    name = _model_name()
+    if name not in _st_cache:
+        if SentenceTransformer is None:
+            raise RuntimeError(
+                "sentence-transformers is not installed; run "
+                "`pip install -r requirements.txt`"
+            )
+        _st_cache[name] = SentenceTransformer(name)
+    return _st_cache[name]
+
+
+def _st_embed(texts: list[str]) -> np.ndarray:
+    model = _st_model()
+    arr = model.encode(
+        list(texts),
+        normalize_embeddings=True,
+        convert_to_numpy=True,
+        show_progress_bar=False,
+    )
+    return np.asarray(arr, dtype="float32")
+
+
+def _ollama_embed(texts: list[str]) -> np.ndarray:
+    url = _ollama_url() + "/api/embeddings"
+    model = _model_name()
+    rows = []
+    for text in texts:
+        payload = json.dumps({"model": model, "prompt": text}).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        vec = np.asarray(data["embedding"], dtype="float32")
+        norm = float(np.linalg.norm(vec))
+        if norm > 0:
+            vec = vec / norm
+        rows.append(vec)
+    if not rows:
+        return np.zeros((0, 0), dtype="float32")
+    return np.vstack(rows)
+
+
+def embed(texts) -> np.ndarray:
+    """Embed a list of strings into an (n, dim) float32, L2-normalized array."""
+    texts = list(texts)
+    if not texts:
+        return np.zeros((0, 0), dtype="float32")
+    if _backend_name() == "ollama":
+        return _ollama_embed(texts)
+    return _st_embed(texts)
+
+
+def embedding_dim() -> int:
+    """Return the embedding dimensionality of the active backend."""
+    return int(embed(["dimension probe"]).shape[1])
+\end{lstlisting}
+
+\subsection{Line by line}
+\begin{description}
+  \item[\texttt{DEFAULT\_ST\_MODEL}, \texttt{DEFAULT\_OLLAMA\_MODEL}] The
+    model names used when the user does not override them. \texttt{bge-small}
+    produces 384-dimensional vectors and runs fine on a CPU.
+  \item[\texttt{\_st\_cache}] A dictionary used to load each model only once.
+    Loading a model is expensive, so we keep it in memory keyed by name.
+  \item[\texttt{\_backend\_name} / \texttt{\_model\_name} /
+    \texttt{\_ollama\_url}] Read configuration from environment variables with
+    sensible defaults. \texttt{os.environ.get(key, default)} returns the
+    default when the variable is unset. \texttt{.rstrip("/")} removes a
+    trailing slash so URL building is clean.
+  \item[\texttt{backend\_id}] Returns a string like
+    \texttt{"sentence-transformers:BAAI/bge-small-en-v1.5"}. The indexer stores
+    this so that if you later switch models, it knows the old vectors are
+    incompatible and rebuilds.
+  \item[\texttt{\_st\_model}] Lazily constructs and caches the
+    \texttt{SentenceTransformer}. If the library is missing it raises a clear
+    error telling you to install requirements.
+  \item[\texttt{\_st\_embed}] Calls \texttt{model.encode(...)} with
+    \texttt{normalize\_embeddings=True} (unit-length vectors) and returns a
+    float32 numpy array. float32 halves memory versus float64 with no quality
+    loss here.
+  \item[\texttt{\_ollama\_embed}] The alternative backend. For each text it
+    builds a JSON request, POSTs it to Ollama's \texttt{/api/embeddings}
+    endpoint using only the standard library (\texttt{urllib}), reads the
+    vector back, and normalizes it by dividing by its length
+    (\texttt{np.linalg.norm}). \texttt{np.vstack(rows)} stacks the per-text
+    vectors into one matrix.
+  \item[\texttt{embed}] The public dispatcher. It converts the input to a list,
+    short-circuits on empty input, and routes to the chosen backend.
+  \item[\texttt{embedding\_dim}] Convenience: embeds a probe string and reports
+    the vector width (\texttt{.shape[1]} is the number of columns).
+\end{description}
+
+\section{index.py}
+
+\subsection{Purpose}
+The build step. It walks a repository, computes a content hash for every file,
+and re-chunks plus re-embeds only the files whose hash changed since last time
+(incremental indexing). Chunks and their vectors are written to a per-repo
+SQLite database under \texttt{\textasciitilde/.cache/code-index/}.
+
+\subsection{Code}
+\begin{lstlisting}[style=python]
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+from chunker import chunk_file
+from embed_backends import backend_id, embed
+
+
+IGNORE_DIRS = {
+    ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "__pycache__",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache", "dist", "build",
+    ".next", ".turbo", ".idea", ".vscode", "target", ".tox", ".gradle",
+    "site-packages", ".cursor", ".egg-info", "vendor", ".terraform",
+}
+IGNORE_FILES = {
+    "uv.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "poetry.lock", "Cargo.lock", "composer.lock",
+}
+MAX_FILE_BYTES = 1_500_000
+EMBED_BATCH = 256
+
+
+def db_path_for(root: Path) -> Path:
+    root = root.resolve()
+    slug = root.name or "root"
+    digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
+    base = Path.home() / ".cache" / "code-index"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / f"{slug}-{digest}.db"
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS chunks (
+            id        INTEGER PRIMARY KEY,
+            path      TEXT NOT NULL,
+            start     INTEGER,
+            end       INTEGER,
+            text      TEXT NOT NULL,
+            file_hash TEXT NOT NULL,
+            vector    TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
+        CREATE TABLE IF NOT EXISTS files (
+            path      TEXT PRIMARY KEY,
+            file_hash TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT
+        );
+        """
+    )
+    conn.commit()
+
+
+def _get_meta(conn, key):
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _set_meta(conn, key, value):
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def _hash_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(65536), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _walk(root: Path):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in IGNORE_DIRS and not d.startswith(".")
+        ]
+        for name in filenames:
+            if name in IGNORE_FILES or name.startswith("."):
+                continue
+            abs_path = Path(dirpath) / name
+            try:
+                if abs_path.is_symlink() or abs_path.stat().st_size > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            rel = os.path.relpath(abs_path, root).replace(os.sep, "/")
+            yield rel, abs_path
+\end{lstlisting}
+
+\noindent The build loop itself (abridged here; see the source for the full
+function) deletes chunks of changed/removed files, then for each changed file
+accumulates \texttt{(path, start, end, text, file\_hash)} rows and flushes them
+in batches of \texttt{EMBED\_BATCH}: it embeds the batch's texts and inserts the
+rows with their vectors as JSON. A \texttt{meta} row records the active
+\texttt{backend\_id} so a model change triggers a full rebuild.
+
+\subsection{Line by line}
+\begin{description}
+  \item[\texttt{from chunker import chunk\_file} etc.] This file is the
+    orchestrator; it imports the chunker and embedder so it can call them.
+  \item[\texttt{IGNORE\_DIRS}, \texttt{IGNORE\_FILES}] Sets of directory and
+    file names to skip (version control, virtualenvs, build output, giant lock
+    files). Membership testing in a \texttt{set} is fast.
+  \item[\texttt{MAX\_FILE\_BYTES}, \texttt{EMBED\_BATCH}] Skip files larger than
+    \textasciitilde1.5\,MB, and embed/insert 256 chunks at a time.
+  \item[\texttt{db\_path\_for}] Computes the database path for a repo. It takes
+    the folder name plus the first 8 hex characters of a SHA-1 of the absolute
+    path, so two different repos with the same folder name never collide.
+    \texttt{base.mkdir(parents=True, exist\_ok=True)} creates the cache folder
+    if needed.
+  \item[\texttt{\_ensure\_schema}] Runs \texttt{executescript} to create three
+    tables if they do not exist: \texttt{chunks} (the data + vectors),
+    \texttt{files} (path $\rightarrow$ last seen hash, for incremental), and
+    \texttt{meta} (key/value, e.g. the backend id). The index on
+    \texttt{chunks(path)} speeds up per-file deletes.
+  \item[\texttt{\_get\_meta} / \texttt{\_set\_meta}] Read and upsert a meta row.
+    The \texttt{ON CONFLICT ... DO UPDATE} clause is an SQLite ``upsert'':
+    insert, or update if the key already exists. The \texttt{?} placeholders
+    bind values safely (no SQL injection).
+  \item[\texttt{\_hash\_file}] Streams the file in 64\,KB blocks into a SHA-256
+    hasher and returns the hex digest. The
+    \texttt{iter(lambda: f.read(65536), b"")} idiom calls the lambda
+    repeatedly until it returns the empty-bytes sentinel (end of file), so even
+    huge files use constant memory.
+  \item[\texttt{\_walk}] Wraps \texttt{os.walk}. The line
+    \texttt{dirnames[:] = [...]} edits the directory list \emph{in place} so
+    \texttt{os.walk} does not descend into ignored or hidden folders. It skips
+    ignored/hidden files, symlinks, and oversize files, then yields each file's
+    path \emph{relative} to the repo root (with forward slashes for
+    portability) along with its absolute path.
+  \item[The build loop (in \texttt{build\_index})] Compares each file's fresh
+    hash to the stored one; unchanged files are skipped. Changed files have
+    their old chunks deleted and new chunks embedded in batches. Files that
+    vanished from disk have their chunks and \texttt{files} row removed. Counts
+    are reported at the end.
+\end{description}
+
+\section{query.py}
+
+\subsection{Purpose}
+The search step. Given a question and a repo, it loads every stored vector into
+one numpy matrix, embeds the question, computes all cosine scores at once with
+a single matrix-vector multiply, and prints the top matches with their location
+and code.
+
+\subsection{Code}
+\begin{lstlisting}[style=python]
+import argparse
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from embed_backends import backend_id, embed
+from index import db_path_for
+
+
+PREVIEW_LINES = 25
+PREVIEW_CHARS = 1600
+
+
+def _load_matrix(conn: sqlite3.Connection):
+    rows = []
+    vectors = []
+    for chunk_id, path, start, end, text, vector in conn.execute(
+        "SELECT id, path, start, end, text, vector FROM chunks"
+    ):
+        if not vector:
+            continue
+        rows.append((chunk_id, path, start, end, text))
+        vectors.append(json.loads(vector))
+    if not vectors:
+        return rows, np.zeros((0, 0), dtype="float32")
+    return rows, np.asarray(vectors, dtype="float32")
+
+
+def _top_k(matrix: np.ndarray, query_vec: np.ndarray, k: int):
+    sims = matrix @ query_vec
+    k = min(k, sims.shape[0])
+    if k <= 0:
+        return []
+    part = np.argpartition(-sims, k - 1)[:k]
+    order = part[np.argsort(-sims[part])]
+    return [(int(i), float(sims[i])) for i in order]
+
+
+def _preview(text: str, full: bool) -> str:
+    if full:
+        return text
+    lines = text.splitlines()
+    clipped = "\n".join(lines[:PREVIEW_LINES])
+    if len(clipped) > PREVIEW_CHARS:
+        clipped = clipped[:PREVIEW_CHARS] + " ..."
+    elif len(lines) > PREVIEW_LINES:
+        clipped += "\n    ..."
+    return clipped
+\end{lstlisting}
+
+\noindent The \texttt{search} function ties these together: it opens the DB,
+warns if the stored backend differs from the active one, loads the matrix,
+embeds the question, calls \texttt{\_top\_k}, and prints each hit as
+\texttt{\#rank score path:start-end} followed by the (previewed) code.
+
+\subsection{Line by line}
+\begin{description}
+  \item[\texttt{from index import db\_path\_for}] Reuses the exact same path
+    logic as the indexer so query and index always agree on which DB file to
+    use.
+  \item[\texttt{PREVIEW\_LINES}, \texttt{PREVIEW\_CHARS}] How much of a chunk to
+    show by default (full text is available with \texttt{--full}).
+  \item[\texttt{\_load\_matrix}] Iterates over all chunk rows. Each stored
+    vector is a JSON string, so \texttt{json.loads} turns it back into a list
+    of numbers. The metadata (id, path, lines, text) is kept in \texttt{rows};
+    the vectors are stacked into one float32 matrix with \texttt{np.asarray}.
+  \item[\texttt{\_top\_k}] The heart of the search. Because all vectors are
+    unit-length, \texttt{matrix @ query\_vec} (a matrix-vector product) yields
+    the cosine similarity of the question to \emph{every} chunk in one fast
+    operation. \texttt{np.argpartition(-sims, k-1)[:k]} grabs the indices of
+    the \texttt{k} highest scores without fully sorting (fast), and
+    \texttt{np.argsort} then orders just those \texttt{k} from best to worst.
+    It returns \texttt{(index, score)} pairs.
+  \item[\texttt{\_preview}] Trims a chunk for display: at most
+    \texttt{PREVIEW\_LINES} lines and \texttt{PREVIEW\_CHARS} characters, adding
+    an ellipsis when truncated, unless \texttt{full} is requested.
+  \item[\texttt{search} / \texttt{main}] \texttt{main} parses arguments
+    (\texttt{--root}, \texttt{--db}, \texttt{--k}, \texttt{--full}) and resolves
+    the DB path. \texttt{search} guards against a missing/empty index, warns on
+    a backend mismatch, then runs the retrieval and prints results.
+\end{description}
+
+\section{Built-ins and Library Functions}
+\begin{description}
+  \item[\texttt{len(x)}] Number of items in a list, string, or other container.
+  \item[\texttt{range(start, stop)}] The integers from \texttt{start} up to but
+    not including \texttt{stop}; used for counting loops.
+  \item[\texttt{enumerate(seq, start)}] Loops yielding \texttt{(index, item)}
+    pairs; \texttt{start} sets the first index.
+  \item[\texttt{min(a, b)} / \texttt{max(...)}] The smaller / larger value.
+  \item[\texttt{sorted} / \texttt{list.sort(key=...)}] Order items; \texttt{key}
+    is a function picking the value to sort on (here \texttt{lambda c: c.start}).
+  \item[\texttt{open(path, "rb")}] Open a file; \texttt{"rb"} = read binary.
+    Used in a \texttt{with} block so it auto-closes.
+  \item[\texttt{iter(callable, sentinel)}] Call \texttt{callable()} repeatedly
+    until it returns \texttt{sentinel}; used to read a file block by block.
+  \item[\texttt{print(...)}] Write text to standard output.
+  \item[\texttt{int(x)} / \texttt{float(x)} / \texttt{str(x)}] Type conversions.
+  \item[\texttt{set\{...\}} and \texttt{x in set}] A collection with fast
+    membership tests, used for ignore lists and node-type lookups.
+  \item[\texttt{dict\{...\}} and \texttt{d.get(key, default)}] Key/value map;
+    \texttt{.get} returns a default instead of erroring on a missing key.
+  \item[\texttt{str.splitlines()}] Split text into a list of lines.
+  \item[\texttt{str.join(seq)}] Join a list of strings with a separator.
+  \item[\texttt{str.strip()}] Remove leading/trailing whitespace; truthy only
+    if there is real content.
+  \item[\texttt{str.encode("utf-8")} / \texttt{bytes.decode(...)}] Convert
+    between text and bytes; \texttt{errors="replace"} swaps undecodable bytes
+    for a placeholder instead of crashing.
+  \item[\texttt{raise SystemExit(code)}] End the program with an exit status.
+  \item[\texttt{@dataclass}] Decorator that auto-writes a class's constructor
+    and helpers from its field annotations.
+  \item[\texttt{lambda}] A small anonymous, inline function.
+  \item[\texttt{pathlib.Path(p)}] An object representing a filesystem path.
+  \item[\texttt{Path.home()}] The user's home directory.
+  \item[\texttt{Path.resolve()}] Absolute, symlink-free path.
+  \item[\texttt{Path.suffix} / \texttt{Path.name}] File extension / final
+    component.
+  \item[\texttt{Path.read\_bytes()}] Read the whole file as bytes.
+  \item[\texttt{Path.is\_symlink()} / \texttt{Path.is\_dir()}] Path type checks.
+  \item[\texttt{Path.stat().st\_size}] File size in bytes.
+  \item[\texttt{Path.mkdir(parents=True, exist\_ok=True)}] Create a directory
+    (and parents), no error if it exists.
+  \item[\texttt{hashlib.sha256()} / \texttt{.update()} / \texttt{.hexdigest()}]
+    Build a SHA-256 hash incrementally and read it as hex.
+  \item[\texttt{hashlib.sha1(...)}] A shorter hash, used only as a
+    non-security folder id.
+  \item[\texttt{json.dumps(obj)} / \texttt{json.loads(s)}] Serialize to / parse
+    from a JSON string (how vectors are stored and read back).
+  \item[\texttt{sqlite3.connect(path)}] Open or create a SQLite database file.
+  \item[\texttt{conn.execute(sql, params)}] Run one parameterized SQL statement.
+  \item[\texttt{conn.executemany(sql, rows)}] Run one statement for many rows.
+  \item[\texttt{conn.executescript(sql)}] Run several statements at once.
+  \item[\texttt{cursor.fetchone()}] Fetch the next result row, or \texttt{None}.
+  \item[\texttt{conn.commit()} / \texttt{conn.close()}] Save writes / close the
+    connection.
+  \item[\texttt{os.walk(root)}] Recursively yield
+    \texttt{(dirpath, dirnames, filenames)}.
+  \item[\texttt{os.path.relpath(p, start)}] Path of \texttt{p} relative to
+    \texttt{start}.
+  \item[\texttt{os.sep}] The OS path separator.
+  \item[\texttt{os.environ.get(key, default)}] Read an environment variable.
+  \item[\texttt{argparse.ArgumentParser} / \texttt{add\_argument} /
+    \texttt{parse\_args}] Define and parse command-line options.
+  \item[\texttt{time.time()}] Current time in seconds; subtract two readings for
+    elapsed time.
+  \item[\texttt{urllib.request.Request / urlopen}] Build and send an HTTP
+    request using only the standard library.
+  \item[\texttt{np.asarray(x, dtype)}] Make a numpy array of a given type.
+  \item[\texttt{np.zeros((n, m))}] All-zeros array of a shape.
+  \item[\texttt{np.vstack(rows)}] Stack 1-D arrays into a 2-D matrix.
+  \item[\texttt{np.linalg.norm(v)}] Vector length (L2 norm); dividing by it
+    normalizes the vector.
+  \item[\texttt{matrix @ vector}] Matrix-vector product; here it computes all
+    cosine scores in one shot.
+  \item[\texttt{np.argpartition(a, k)}] Indices of the k smallest values without
+    a full sort (we negate to get the largest).
+  \item[\texttt{np.argsort(a)}] Indices that would sort the array.
+  \item[\texttt{SentenceTransformer(name)} / \texttt{.encode(...)}] Load an
+    embedding model and turn texts into vectors.
+  \item[\texttt{get\_parser(lang)} / \texttt{parser.parse(bytes)}] Get a
+    tree-sitter parser and build a syntax tree.
+  \item[\texttt{node.named\_children}, \texttt{node.type},
+    \texttt{node.start\_point}, \texttt{node.start\_byte}] Walk and slice the
+    syntax tree.
+  \item[\texttt{PdfReader(path)} / \texttt{page.extract\_text()}] Open a PDF and
+    pull a page's text.
+\end{description}
+
+\section{Concepts}
+\begin{description}
+  \item[Embedding] A function that maps a piece of text to a fixed-length list
+    of numbers (a vector) such that texts with similar meaning land near each
+    other. We use a small neural model (bge-small) that outputs 384 numbers per
+    text.
+  \item[Cosine similarity] A measure of how aligned two vectors are,
+    independent of their length. If both vectors are normalized to length 1, it
+    is simply their dot product --- which is why we normalize at embed time and
+    can then rank with a single matrix multiply.
+  \item[Abstract Syntax Tree (AST) / tree-sitter] A tree representation of a
+    program's structure (modules contain classes contain functions, ...).
+    tree-sitter parses source code into this tree quickly and for many
+    languages, letting us cut chunks along real boundaries (a whole function)
+    instead of arbitrary line counts.
+  \item[Chunking] Splitting files into retrievable pieces. Good chunks are
+    self-contained (a function), so a match points you at something meaningful.
+    Gap-filling ensures even non-definition code is searchable.
+  \item[Incremental indexing] Re-processing only what changed. We store a
+    SHA-256 hash of each file; on the next run, files whose hash matches are
+    skipped, so updates are near-instant.
+  \item[Brute-force vs. approximate search] We compare the query to every
+    vector (``brute force''). With numpy this is milliseconds up to roughly a
+    million vectors. Beyond that, an approximate index (e.g. \texttt{sqlite-vec})
+    trades a little accuracy for sub-linear speed.
+  \item[Backends and portability] By hiding the model behind one
+    \texttt{embed()} function and recording a \texttt{backend\_id}, the same
+    pipeline can use a local model, a code-specific model, or an Ollama server,
+    and knows to rebuild when the model changes.
+\end{description}
+
+\end{document}

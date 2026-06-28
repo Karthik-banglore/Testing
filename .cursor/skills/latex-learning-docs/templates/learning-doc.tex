@@ -1,0 +1,84 @@
+% Learning document template.
+% Copy this file, then replace the <PLACEHOLDERS> and duplicate the per-script
+% section as many times as needed. Compile with: pdflatex <file>.tex (twice).
+
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{parskip}
+
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue}
+
+% Code style used by every \begin{lstlisting} block.
+\definecolor{codegray}{gray}{0.95}
+\definecolor{codecomment}{rgb}{0.25,0.5,0.35}
+\definecolor{codekw}{rgb}{0.1,0.1,0.7}
+\definecolor{codestr}{rgb}{0.6,0.1,0.1}
+\lstdefinestyle{python}{
+  language=Python,
+  backgroundcolor=\color{codegray},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecomment}\itshape,
+  stringstyle=\color{codestr},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  breaklines=true,
+  showstringspaces=false,
+  frame=single,
+  tabsize=4,
+}
+
+\title{<PROJECT TITLE>: A Line-by-Line Study}
+\author{<AUTHOR>}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Overview}
+% 2-4 sentences: what the project does, what files it has, and how the pieces
+% fit together. Mention the data flow at a high level.
+<OVERVIEW>
+
+% ===========================================================================
+% Duplicate this block once per script.
+% ===========================================================================
+\section{<script\_name.py>}
+
+\subsection{Purpose}
+% One short paragraph: what this file is responsible for.
+<PURPOSE>
+
+\subsection{Code}
+\begin{lstlisting}[style=python]
+<PASTE THE FULL SCRIPT HERE>
+\end{lstlisting}
+
+\subsection{Line by line}
+% Walk the code top to bottom. Explain each meaningful line or block: what it
+% does and why it is there. Use a description list for readability.
+\begin{description}
+  \item[Lines X--Y] <explanation>
+\end{description}
+% ===========================================================================
+
+\section{Built-ins and Library Functions}
+% Every built-in / library function used anywhere in the listings, each with a
+% one-line plain-English explanation. Do not skip "obvious" ones.
+\begin{description}
+  \item[\texttt{<name>}] <what it does, in plain English>
+\end{description}
+
+\section{Concepts}
+% Explain the domain ideas the code embodies, in plain English.
+\begin{description}
+  \item[<Concept>] <explanation>
+\end{description}
+
+\end{document}
